@@ -57,6 +57,7 @@ const NODE_ACTIONS = [
   { id: "reinitialize", label: "Reinitialize", icon: "reinitialize", method: "POST", path: "/reinitialize" },
   { id: "failover", label: "Failover", icon: "failover", method: "POST", path: "/failover" },
   { id: "switchover", label: "Switchover", icon: "switchover", method: "POST", path: "/switchover" },
+  { id: "demote", label: "Demote", icon: "switchover", method: "POST", path: "/switchover" },
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -247,11 +248,15 @@ function clusterSignature(members) {
   );
 }
 
+function isLeaderRole(role) {
+  return ["leader", "primary", "master", "standby_leader"].includes(role);
+}
+
 function clusterStatus(members) {
   if (!members || !members.length) {
     return { level: "degraded", label: "Cluster Degraded" };
   }
-  const leader = members.find((m) => ["leader", "primary", "master"].includes(m.role));
+  const leader = members.find((m) => isLeaderRole(m.role));
   const replicas = members.filter((m) => m !== leader);
   if (!leader || replicas.length === 0) {
     return { level: "degraded", label: "Cluster Degraded" };
@@ -342,8 +347,7 @@ async function apiCall(method, path, body, baseUrl) {
 // ---- cluster tree (Cluster Status) ----
 
 function orderedMembers(members) {
-  const leader =
-    members.find((m) => ["leader", "primary", "master"].includes(m.role)) || members[0];
+  const leader = members.find((m) => isLeaderRole(m.role)) || members[0];
   const replicas = members.filter((m) => m !== leader);
   return [leader, ...replicas];
 }
@@ -389,6 +393,8 @@ function renderClusterTree(members, container, scope) {
           showRestartForm(member);
         } else if (actionId === "switchover") {
           showPromoteForm(member);
+        } else if (actionId === "demote") {
+          showDemoteForm(member);
         } else {
           confirmNodeAction(member, actionId);
         }
@@ -494,6 +500,8 @@ function nodeFooterActions(isLeader) {
   if (!isLeader) {
     actions.push({ id: "reinitialize", label: "Reinitialize" });
     actions.push({ id: "switchover", label: "Promote" });
+  } else {
+    actions.push({ id: "demote", label: "Demote" });
   }
   return actions;
 }
@@ -716,6 +724,8 @@ function actionBody(id, node) {
       return { candidate: node.name };
     case "switchover":
       return { leader: currentLeaderName(), candidate: node.name };
+    case "demote":
+      return { leader: nodeName(node) };
     case "restart":
       return {};
     case "reinitialize":
@@ -725,8 +735,12 @@ function actionBody(id, node) {
   }
 }
 
+function currentLeader() {
+  return (state.clusterMembers || []).find((m) => isLeaderRole(m.role)) || null;
+}
+
 function currentLeaderName() {
-  const leader = state.clusterMembers && state.clusterMembers[0];
+  const leader = currentLeader();
   return leader && leader.name != null ? String(leader.name) : "";
 }
 
@@ -931,11 +945,23 @@ function showRestartForm(node) {
 
 function showPromoteForm(node) {
   const scheduleDefault = isoOneHourAhead();
+  const leaderName = currentLeaderName();
+  const candidateName = nodeName(node);
   $("modal").innerHTML = `
-    <div class="text-xl font-semibold text-slate-800 mb-1">Promote ${escapeHtml(nodeName(node))}</div>
-    <div class="text-sm text-slate-500 mb-3">Promote this replica to leader</div>
+    <div class="text-xl font-semibold text-slate-800 mb-1">Promote ${escapeHtml(candidateName)}</div>
+    <div class="text-sm text-slate-500 mb-3">Promote this replica to leader. The leader and candidate are pre-filled from the cluster state; you can adjust them if needed.</div>
     <div id="promote-error" class="hidden mb-2 text-sm text-red-600"></div>
     <div class="space-y-4">
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">Leader</label>
+        <input id="promote-leader" type="text" value="${escapeHtml(leaderName)}" class="w-full rounded border border-slate-300 px-2 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500" />
+        <p class="mt-1 text-xs text-slate-500">Current leader name (sent to Patroni as the switchover source).</p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">Candidate</label>
+        <input id="promote-candidate" type="text" value="${escapeHtml(candidateName)}" class="w-full rounded border border-slate-300 px-2 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500" />
+        <p class="mt-1 text-xs text-slate-500">Pre-filled with the selected replica. You can clear it to let Patroni choose automatically.</p>
+      </div>
       <div>
         <label class="block text-sm font-medium text-slate-700 mb-1">When</label>
         <div class="space-y-2">
@@ -968,14 +994,101 @@ function showPromoteForm(node) {
     });
   });
   $("modal").querySelector("[data-send]").addEventListener("click", () => {
-    const body = {
-      leader: currentLeaderName(),
-      candidate: node.name,
-    };
+    const leader = $("promote-leader").value.trim();
+    const candidate = $("promote-candidate").value.trim();
+    const body = {};
+    if (leader) body.leader = leader;
+    if (candidate) body.candidate = candidate;
     const when = document.querySelector('input[name="promote-when"]:checked').value;
     const err = $("promote-error");
     if (when === "schedule") {
       const schedule = $("promote-schedule").value.trim();
+      if (!schedule) {
+        err.textContent = "Schedule is required when Schedule mode is selected.";
+        err.classList.remove("hidden");
+        return;
+      }
+      err.classList.add("hidden");
+      body.scheduled_at = schedule;
+    }
+    runNodeAction(node, "switchover", body);
+  });
+  $("modal").querySelector("[data-cancel]").addEventListener("click", closeModal);
+}
+
+function showDemoteForm(node) {
+  const scheduleDefault = isoOneHourAhead();
+  const leaderName = nodeName(node);
+  const candidates = (state.clusterMembers || []).filter((m) => nodeName(m) !== leaderName);
+  const candidateOptions = [
+    `<option value="">Auto (Patroni chooses)</option>`,
+    ...candidates.map((m) => {
+      const name = nodeName(m);
+      const role = m.role != null ? String(m.role) : "";
+      const stateText = m.state != null ? String(m.state) : "";
+      const label = [name, role, stateText].filter(Boolean).join(" — ");
+      return `<option value="${escapeHtml(name)}">${escapeHtml(label)}</option>`;
+    }),
+  ].join("");
+
+  $("modal").innerHTML = `
+    <div class="text-xl font-semibold text-slate-800 mb-1">Demote ${escapeHtml(leaderName)}</div>
+    <div class="text-sm text-slate-500 mb-3">Demote this leader via switchover. Pick a specific candidate or let Patroni choose the next leader automatically.</div>
+    <div id="demote-error" class="hidden mb-2 text-sm text-red-600"></div>
+    <div class="space-y-4">
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">Current leader</label>
+        <input id="demote-leader" type="text" value="${escapeHtml(leaderName)}" class="w-full rounded border border-slate-300 px-2 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500" />
+        <p class="mt-1 text-xs text-slate-500">The leader to demote (sent as <code>leader</code>).</p>
+      </div>
+      <div>
+        <label for="demote-candidate" class="block text-sm font-medium text-slate-700 mb-1">Candidate to promote</label>
+        <select id="demote-candidate" class="w-full rounded border border-slate-300 px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+          ${candidateOptions}
+        </select>
+        <p class="mt-1 text-xs text-slate-500">Leave as “Auto” to let Patroni select the best replacement candidate.</p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">When</label>
+        <div class="space-y-2">
+          <label class="flex items-start gap-2.5 cursor-pointer select-none">
+            <input type="radio" name="demote-when" value="now" checked class="mt-0.5 h-4 w-4 shrink-0 border-slate-300 accent-brand focus:ring-brand" />
+            <span class="text-sm text-slate-700">Demote now</span>
+          </label>
+          <label class="flex items-start gap-2.5 cursor-pointer select-none">
+            <input type="radio" name="demote-when" value="schedule" class="mt-0.5 h-4 w-4 shrink-0 border-slate-300 accent-brand focus:ring-brand" />
+            <span class="text-sm text-slate-700">Schedule</span>
+          </label>
+        </div>
+      </div>
+      <div id="demote-schedule-wrap" class="hidden">
+        <label for="demote-schedule" class="block text-sm font-medium text-slate-700 mb-1">Schedule</label>
+        <input id="demote-schedule" type="text" value="${escapeHtml(scheduleDefault)}" required class="w-full rounded border border-slate-300 px-2 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500" />
+        <p class="mt-1 text-xs text-slate-500">Timestamp with time zone — schedule the switchover in the future.</p>
+      </div>
+    </div>
+    <div class="flex items-center justify-end gap-2 mt-4">
+      <button data-cancel class="px-4 py-2 rounded bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-semibold">Cancel</button>
+      <button data-send class="px-4 py-2 rounded bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold">Demote</button>
+    </div>
+  `;
+  showModal();
+  const scheduleWrap = $("demote-schedule-wrap");
+  document.querySelectorAll('input[name="demote-when"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      scheduleWrap.classList.toggle("hidden", radio.value !== "schedule");
+    });
+  });
+  $("modal").querySelector("[data-send]").addEventListener("click", () => {
+    const leader = $("demote-leader").value.trim();
+    const candidate = $("demote-candidate").value.trim();
+    const body = {};
+    if (leader) body.leader = leader;
+    if (candidate) body.candidate = candidate;
+    const when = document.querySelector('input[name="demote-when"]:checked').value;
+    const err = $("demote-error");
+    if (when === "schedule") {
+      const schedule = $("demote-schedule").value.trim();
       if (!schedule) {
         err.textContent = "Schedule is required when Schedule mode is selected.";
         err.classList.remove("hidden");
@@ -1039,10 +1152,15 @@ function showNodeActionResult(node, spec, result) {
   const ok = result.status_code >= 200 && result.status_code < 300;
   const statusText = result.status_code || "ERR";
   const detail = result.raw || result.error || "";
+  const hint =
+    !ok && /suitable/i.test(detail) && /promot/i.test(detail)
+      ? '<div class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded p-2 mb-3">Patroni rejected the candidate as unsuitable. Check that the replica is streaming, caught up (or within allowed lag), and not tagged nofailover/noloadbalance in a way that blocks promotion. You can also leave Candidate blank to let Patroni choose.</div>'
+      : "";
   $("modal").innerHTML = `
     <div class="text-xl font-semibold text-slate-800 mb-2">${spec.label} ${escapeHtml(nodeName(node))}</div>
     <div class="text-lg font-bold ${ok ? "text-emerald-600" : "text-red-600"} mb-1">${statusText}</div>
     ${detail ? `<div class="text-xs text-slate-500 font-mono break-all max-h-40 overflow-auto mb-3">${escapeHtml(detail)}</div>` : ""}
+    ${hint}
     <button data-close class="w-full px-3 py-2 rounded bg-slate-200 hover:bg-slate-300 text-sm font-medium">Close</button>
   `;
   $("modal").querySelector("[data-close]").addEventListener("click", closeModal);
@@ -1050,7 +1168,14 @@ function showNodeActionResult(node, spec, result) {
 
 async function executeNodeAction(node, actionId, body) {
   const spec = actionSpec(actionId);
-  const baseUrl = originOf(node.api_url != null ? String(node.api_url) : "");
+  // Switchover/failover should be sent to the leader's Patroni API when known.
+  // Sending to a replica can fail in some topologies/proxy setups.
+  let baseUrl = originOf(node.api_url != null ? String(node.api_url) : "");
+  if (actionId === "switchover" || actionId === "demote" || actionId === "failover") {
+    const leader = currentLeader();
+    const leaderUrl = leader ? originOf(leader.api_url != null ? String(leader.api_url) : "") : "";
+    if (leaderUrl) baseUrl = leaderUrl;
+  }
   if (!baseUrl) {
     return { status_code: 0, raw: "", error: "No API URL for this node", headers: {}, data: null };
   }
